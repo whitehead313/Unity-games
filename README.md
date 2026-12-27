@@ -1,552 +1,361 @@
-# Unity Game → iOS Porting Guide
+# HuniePop iOS Port
 
-> Single-file edition: the full guide, templates, and checklists are all in this one README, so it can be uploaded to GitHub from a phone in one file.
+A native iOS port of HuniePop, rebuilt from the PC Unity build and finished on **December 27, 2026**.
 
-How to take an old PC Unity game you own and rebuild it as a native iOS app
-using only GitHub Actions (no Mac, no PC required) — the route proven on a
-Unity 4-era dating-sim/puzzle game in December 2026.
+The final build runs fullscreen on iPhone with no black side bars, no stretched background or HUD, touch input, dialog/options, and the bubble/match gameplay working.
 
-> **Public-safe:** This guide contains no game files, no assets, no ROMs,
-> no credentials, and no private links. You must supply your own legally
-> obtained copy of any game. Keep your reconstructed project and built IPA
-> private — they contain the full game data.
+> This README documents the porting work. It does **not** contain the game, an IPA, extracted game assets, private storage links, credentials, or secret values.
 
-## The route in one picture
+## Final result
 
-```
-Your PC game files (private storage)
-        │
-        ▼
-AssetRipper reconstructs a Unity project
-        │
-        ▼
-Fix decompiled scripts for modern Unity (2022.3 LTS)
-        │
-        ▼
-Unity builds IL2CPP Xcode project (iOS, Metal)
-        │
-        ▼
-Xcode builds unsigned / ad-hoc-signed IPA
-        │
-        ▼
-Sideload (e.g. LiveContainer) → test on device → read logs → iterate
-```
+- Native iOS build produced through GitHub Actions
+- Unity IL2CPP build for iPhone
+- Fullscreen landscape presentation
+- No black bars on the sides
+- Backgrounds cover the screen without distortion
+- HUD and panels keep their original proportions
+- Gameplay rendered at 80% of screen height so it does not feel too zoomed in
+- Touch controls through Unity's touch-as-mouse input
+- Hidden keyboard/gamepad polling removed
+- Custom HuniePop app icon
+- Dialog, options, and bubble/match gameplay confirmed on device
 
-## Why you can't just wrap the PC build
+## Why this was not a simple conversion
 
-- iOS forbids JIT compilation, so the PC build's Mono runtime can't run.
-- The fix is **IL2CPP**: Unity recompiles the game's C# to native ARM64.
-- That means you need a *project*, not a cooked build — hence AssetRipper
-  reconstruction from the cooked PC files.
+The supplied PC version was a cooked Unity 4-era build, not a Ren'Py game and not a Unity project that could simply be opened and exported for iOS.
 
-## Docs
+iOS also cannot use the PC build's Mono/JIT approach. The game had to be reconstructed into a Unity project, repaired for a modern Unity version, and rebuilt with IL2CPP.
 
-1. [01 — Reconstructing the project](#doc-01)
-2. [02 — GitHub Actions + Unity setup](#doc-02)
-3. [03 — Fixing decompiled scripts](#doc-03)
-4. [04 — iOS launch crashes](#doc-04)
-5. [05 — Black-screen debugging](#doc-05)
-6. [06 — Dummy shaders & darkness](#doc-06)
-7. [07 — Dialog/data stalls](#doc-07)
-8. [08 — Touch-only input](#doc-08)
-9. [09 — Logging that actually helps](#doc-09)
-10. [10 — Version timeline (case study)](#doc-10)
+The route was:
 
-Templates and checklists are included at the end of this file: [Templates](#templates) · [Checklists](#checklists) · [License / sharing note](#license-note)
+1. Inspect the supplied PC files and identify the engine/build layout.
+2. Reconstruct a Unity project with AssetRipper.
+3. Install Unity 2022.3.62f2 LTS and iOS Build Support on a macOS GitHub Actions runner.
+4. Repair decompiled Unity 4-era scripts for Unity 2022.3 and C# 9.
+5. Recover ScriptableObject data that AssetRipper exported as empty shells.
+6. Fix iOS launch, signing, rendering, shader, dialog, input, and fullscreen-fit problems.
+7. Build the Xcode project, package an unsigned IPA, and test every major stage on a real iPhone.
 
-## Golden rules
+## The hard problems
 
-1. **Fix every unique error in the log**, not just the screenshot-visible one.
-2. **Never guess binary/data values.** Capture real data or fail loud.
-3. **Simulate transforms** against the real source before committing a build.
-4. **First exception wins.** Later errors are usually knock-ons.
-5. **A green build ≠ working game.** Only the device proves it.
-6. **Keep game data private.** Public guide, private project/IPA.
+### 1. Reconstructing the Unity project
 
----
+AssetRipper exported the project, but the result was not immediately buildable. The workflow had to fix legacy Unity APIs and decompiler output, including:
 
-<a id="doc-01"></a>
+- Boo/UnityScript namespace references
+- Removed `.camera`, `.renderer`, `.collider`, `.audio`, and `.rigidbody` shortcuts
+- Duplicate assembly attributes
+- Removed WebPlayer-era APIs
+- C# struct syntax that Unity 2022.3 does not support
+- Scope-sensitive camera-variable handling so legitimate variables were not rewritten incorrectly
 
-## 01 — Reconstructing the project
+### 2. Getting the IPA to launch
 
-### Identify the engine first
-Look inside the PC install:
-- `*_Data/mainData`, `Managed/Assembly-CSharp.dll` → **Unity**
-- UnityScript/Boo assemblies (`Assembly-UnityScript.dll`) → Unity 4 era
-- `resources.assets`, `sharedassets*.assets` → cooked Unity data
+The first IPA built successfully but crashed immediately on the phone.
 
-Don't assume the engine from the genre. (Our case study was first guessed
-to be Ren'Py; it was Unity 4.2-era.)
+Logs eventually proved two separate launch layers:
 
-### AssetRipper export
-- Download the macOS build (`.tar.xz` — extract with `tar`, not unzip;
-  opening it as zip gives `BadZipFile`).
-- AssetRipper 2.0's web API needs `application/x-www-form-urlencoded`
-  fields (`Path`, `CreateSubfolder`). Sending multipart silently loads
-  nothing and exports no `Assets` folder.
-- Assert success in the workflow: log contains
-  `Finished processing assets` **and** `exported/Assets` exists.
-- Zip the reconstructed project and store it privately; later builds
-  download it instead of re-ripping.
+- `UnityFramework` was not being signed correctly by a deep-signing pass, so the workflow switched to explicit inside-out ad-hoc signing and verified the framework signature.
+- Unity 2022.3.62f2 did not adopt the UIScene lifecycle required by the newer iOS SDK, so UIKit stopped the app inside `UIApplicationMain` before the app delegate ran. The workflow added the scene manifest, scene delegate, window attachment, and lifecycle forwarding.
 
-### What reconstruction loses
-- **Shaders** become dummy placeholders (see doc 06) — the #1 visual trap.
-- `[Serializable]` attributes on nested data classes may be dropped
-  (see doc 07).
-- Serialized IDs may collapse (e.g. every definition id = 0).
-- Original project settings (color space, resolutions) may not survive.
+After that, the game reached the Unity logo and managed code.
 
----
+### 3. Fixing the black screen
 
-<a id="doc-02"></a>
+The title logic was running, but the PC render chain did not present correctly on iPhone. The original design rendered through a render texture and a presentation quad.
 
-## 02 — GitHub Actions + Unity setup
+The port bypassed that chain and rendered the main camera directly to the screen. That exposed a large overlay covering the design area, which then had to be identified and disabled without removing legitimate backgrounds.
 
-### Runner
-- A macOS runner with Xcode. Self-hosted (e.g. Bitrise) or GitHub-hosted
-  `macos-*`. Self-hosted runners can stall queued — check runner status
-  before assuming your workflow is broken.
-- Committing a workflow file that triggers on push **auto-starts** the
-  build. Don't also press "Run workflow" (duplicate builds).
+### 4. Repairing dummy shaders
 
-### Install Unity headlessly
-- Pin an exact version, e.g. **2022.3.62f2 LTS + iOS Build Support**.
-- Install exactly once. `yes | unity install | tee` under `pipefail`
-  breaks on SIGPIPE and can trigger a bogus second install
-  ("Editor already installed", exit 6).
-- The iOS module lives **beside** Unity.app, not inside it:
-  `/Applications/Unity/Hub/Editor/<version>/PlaybackEngines/iOSSupport`
+The game eventually appeared, but it was uniformly dark and character sprites were garbled.
 
-### Licensing
-- Manual `.alf` activation of Personal licenses is no longer supported.
-- Use a free Unity ID; store email + password as **GitHub repo secrets**
-  (e.g. `UNITY_USERNAME`, `UNITY_PASSWORD`). Username = account **email**,
-  not display name. Never paste passwords in chat/issues/commits.
+The cause was not gamma, texture size, mipmaps, or material color. AssetRipper had exported key tk2d/font shaders as dummy opaque Lambert shaders. They ignored vertex color and texture alpha, so the scene was lit only by weak ambient light and atlas fragments showed where alpha should have cut them out.
 
-### Storage
-- GitHub artifact storage fills up fast with ~225 MB IPAs. Upload outputs
-  and logs to private cloud storage instead; keep artifacts off.
-- IPA-only uploads when game data is unchanged save space/time.
+The workflow replaced those dummy shaders in place, preserving their names and GUIDs, with unlit alpha-blended shaders. Depth-mask dummies were replaced separately with color-mask/depth-write behavior.
 
-### Build settings that matter
-- Scripting backend **IL2CPP**, architecture ARM64, graphics API **Metal**.
-- Managed stripping **disabled** while debugging (stripping can remove
-  reflection-used code).
-- Deployment target must satisfy the runner's Xcode (Xcode 27 rejects
-  iOS 13.0; use 15.0+). Set it in PlayerSettings, the `.pbxproj`, and the
-  `xcodebuild` override so all three agree.
-- Color space: set it in `ProjectSettings.asset` (`m_ActiveColorSpace`)
-  **before** Unity opens the project. Setting it in the same batchmode
-  session as BuildPlayer may never take effect. (Check first — the
-  project may already be Gamma; forcing it can be a no-op.)
+That restored full brightness and clean character sprites.
+
+### 5. Recovering the missing dialog data
+
+The bar scene loaded, but no dialog or options appeared.
+
+Device logs proved all 379 dialog definitions had `id=0` and `steps=0`. AssetRipper had exported every dialog ScriptableObject as an empty shell containing only its script reference and name. The actual serialized fields were missing because typetrees were not stored in the original asset files.
+
+The recovery step:
+
+- Parsed the original PC serialized files with UnityPy
+- Generated typetrees from the original Managed DLLs with TypeTreeGeneratorAPI
+- Decoded 4,481 of 4,589 MonoBehaviours
+- Resolved object references across serialized files
+- Converted recovered fields back into Unity YAML
+- Injected them into the empty exported assets
+- Sanitized invalid surrogate characters in recovered text
+- Failed loudly if the intro dialog was still empty
+
+The final recovery restored 334 dialog assets and 1,423 dialog steps. The intro scene alone recovered 33 steps. After that, dialog, options, and the bubble game worked on device.
+
+### 6. Making it sit perfectly on the phone
+
+The first playable version was pillarboxed. Fullscreen polish then went through several device-tested passes:
+
+- Expand the camera instead of cropping the game
+- Add the HuniePop app icon
+- Re-center filled backgrounds so offscreen staging is not exposed
+- Hide staged objects outside the design area until they slide into view
+- Zoom gameplay out to 80% of screen height
+- Stop backgrounds and HUD elements from stretching wide
+- Uniformly cover-scale only true backgrounds
+- Leave HUD bars and panels at their original proportions
+
+The final result is fullscreen with sharp backgrounds, no black bars, and no distorted characters or UI.
+
+## Single-file showcase
+
+This README contains the full project story, version timeline, and technical notes in one file, so it can be uploaded by itself.
+
+The sanitized final workflow is not embedded here. A real rebuild would require your own legally obtained PC game files, private storage for game-data-bearing outputs, a Unity license available to the runner, repository secrets, a compatible macOS runner with Xcode, and on-device testing.
+
+Do not put game files, IPAs, credentials, or private download links in a public repository.
+
+## Known caveat
+
+The port was declared finished after device testing. One latent data issue remains documented: 45 Query dialog scenes were still empty in the recovered data. If a Query interaction ever stalls, that is the first layer to investigate.
+
+## Status
+
+**Finished — v45, December 27, 2026.**
 
 ---
 
-<a id="doc-03"></a>
+## Version Timeline
 
-## 03 — Fixing decompiled scripts (Unity 4 → 2022.3)
+The port took 45 workflow versions. Each version was driven by a build log, a device log, or a screenshot from the phone.
 
-Expect hundreds of errors at first, in waves: firstpass (post-effects)
-compiles before main game code, so main-code errors only appear after
-firstpass passes. Count **unique** errors; fix all of them per round.
+### v1–v3: Reconstruction
 
-### Proven transforms
-| Old (Unity 4) | Fix |
-|---|---|
-| `using Boo...;` / `using UnityScript...;` | delete; map qualified legacy types |
-| `Properties/AssemblyInfo.cs` duplicate `AssemblyVersion` | delete file + `.meta` |
-| `.camera` shortcut | `.GetComponent<Camera>()` |
-| bare inherited `camera.` | `GetComponent<Camera>()` — scope-aware! |
-| `.renderer` / `base.collider` / `base.audio` / `base.rigidbody` | `GetComponent<...>()` |
-| `camera.hdr` | `allowHDR` |
-| `Camera.isOrthoGraphic` | `orthographic` |
-| `RuntimePlatform.WindowsWebPlayer` | `WebGLPlayer` |
-| `MeshCollider.smoothSphereCollisions` | remove statement |
-| `AddComponent("X")` | `AddComponent<X>()` |
-| `Graphics.DrawProceduralIndirect` | `DrawProceduralIndirectNow` |
-| missing `RuntimeServices`/`Extensions` | small reflection stubs |
+- **v1:** Probed the supplied PC files and attempted AssetRipper reconstruction. Failed because the macOS AssetRipper download was a `.tar.xz` archive, not a zip.
+- **v2:** Fixed archive extraction and moved logs to private storage. AssetRipper still produced no `Assets` folder.
+- **v3:** Fixed the AssetRipper API request format. Reconstruction succeeded and produced the Unity project used by later builds.
 
-### Traps
-- **Scope-aware renaming:** a file may declare its own `camera` variable
-  in one method and use the inherited shortcut in another. Rename declared
-  variables (any type, incl. `tk2dCamera`) inside their brace block only.
-  A naive global replace rewrites declarations and creates syntax errors.
-- **`hit.collider` is legitimate** (`RaycastHit.collider`). Only rewrite
-  named Component/GameObject receivers; never global `.collider`.
-- **Struct auto-properties** (decompiled tk2dUITouch): convert to fields,
-  but struct field initializers are C# 10+ — Unity 2022.3 is C# 9.
-  Use plain fields + `this = default;` first in each constructor.
-- Audit proactively for other removed shortcuts (`.light`, `.animation`,
-  `.guiText`, `Application.loadedLevel`, `Camera.mainCamera`, WWW,
-  UnityEditor references, DllImport) across **all** scripts, and print
-  remaining matches in the log.
-- Print all CS errors + counts in the workflow log; fail loud.
+### v4–v6: Unity on the runner
 
----
+- **v4:** Installed Unity 2022.3.62f2 LTS and iOS Build Support. A broken-pipe failure caused a duplicate install attempt.
+- **v5:** Made installation single-pass and idempotent, but searched for the iOS module in the wrong location.
+- **v6:** Found the correct iOS module path and completed Unity license activation through repository secrets.
 
-<a id="doc-04"></a>
+### v7–v14: Compile repairs
 
-## 04 — iOS launch crashes (before any game code)
+- **v7:** Removed Boo/UnityScript references and mapped legacy types.
+- **v8:** Removed duplicate exported assembly attributes.
+- **v9:** Replaced removed `.camera` shortcuts and added reflection compatibility stubs.
+- **v10:** Handled bare inherited `camera` references and `camera.hdr`.
+- **v11:** Made camera rewriting scope-aware and audited legacy Unity APIs across the scripts.
+- **v12:** Fixed renderer/collider/audio/rigidbody shortcuts and other removed APIs.
+- **v13:** Corrected a false rewrite of legitimate `RaycastHit.collider` usage.
+- **v14:** Fixed tk2d touch struct initialization for C# 9. Unity compiled cleanly; Xcode then rejected the old iOS deployment target.
 
-### Signing: sign inside-out
-`CODE_SIGNING_ALLOWED=NO` leaves nested `UnityFramework.framework`
-unsigned; the app dies instantly with empty Documents.
-`codesign --deep` does **not** walk the iOS `Frameworks/` layout.
-Sign every `Frameworks/*.framework` and `*.dylib` explicitly, then the
-app, ad-hoc (`-s -`). Fail loud unless
-`codesign -dv UnityFramework` shows `Signature=adhoc`.
-An app-level verify passing proves nothing about the framework.
+### v15–v19: First IPA and launch crashes
 
-### UIScene lifecycle (iOS 27 SDK trap)
-- Unity 2022.3.62f2 does not adopt the UIScene lifecycle (fixed upstream
-  in 2022.3.72f1).
-- Built with the iOS 27 SDK, UIKit asserts at launch
-  (`__UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`,
-  EXC_BREAKPOINT/SIGTRAP) inside `UIApplicationMain`, before the app
-  delegate — logo-less instant crash, no managed log.
-- Fix without upgrading Unity: add `UIApplicationSceneManifest` to
-  Info.plist (single scene, `UIApplicationSupportsMultipleScenes=false`),
-  a `UnitySceneDelegate` that attaches Unity's window to the
-  `UIWindowScene` (with retries) and forwards lifecycle callbacks, and
-  `application:configurationForConnectingSceneSession:options:` in the
-  app controller.
-- Validator trap: `strings ... | grep -m1` under `pipefail` dies with
-  SIGPIPE and false-fails. Use plain `grep` (consumes all output).
-  Same for `| head` without `|| true`.
+- **v15:** Raised the deployment target to iOS 15 and produced the first IPA. It crashed instantly on device.
+- **v16:** Added diagnostics and attempted deep signing, but `UnityFramework` remained unsigned.
+- **v17:** Switched to explicit inside-out signing. A workflow typo broke one diagnostic script.
+- **v18:** Fixed the typo and proved `UnityFramework` was ad-hoc signed and loadable.
+- **v19:** Added native crash, signal, stdout, and lifecycle logging. Logs proved the app died inside `UIApplicationMain` before the delegate ran.
 
-### Prove the layer with native logs
-Inject a constructor logger into both `MainApp/main.mm` and
-`Classes/main.mm` writing to Documents: paths, framework existence,
-`dlopen` handle/error, checkpoints (`runUIApplicationMain`,
-`didFinishLaunching`, scene connect), signal handler incl. **SIGTRAP**
-with backtrace, stdout/stderr redirect. Which checkpoint is last names
-the dying layer exactly.
+### v20–v21: UIScene lifecycle
 
----
+- **v20:** Added the UIScene manifest, scene delegate, window attachment, and lifecycle forwarding. A validator pipe bug caused a false failure.
+- **v21:** Fixed the validator. The game reached the Unity logo and managed code, then black-screened during initialization.
 
-<a id="doc-05"></a>
+### v22–v25: Initialization and direct rendering
 
-## 05 — Black-screen debugging (game runs, nothing shows)
+- **v22:** Changed duplicate-prone dictionary `Add` calls in data classes to indexer assignment.
+- **v23:** Guarded subsystem initialization and printed the relevant source into the build log.
+- **v24:** Found the exact camera failure: the game filtered `Screen.resolutions` to 4:3 entries, the iPhone resolution was removed, and the resulting empty list was indexed at `-1`. Supplied a synthetic 1200×900 design resolution and neutralized PC resolution changes.
+- **v25:** Bypassed the PC render-texture presentation chain and rendered the main camera directly to the screen. Title art appeared around a black rectangle covering the design area.
 
-Work the layers in order; each log checkpoint rules layers out:
+### v26–v28: Overlay, pillarbox, darkness
 
-1. **Init abort:** first exception in boot log. Example: duplicate
-   dictionary key in a data-table constructor aborted `GameManager.Init`,
-   leaving thousands of knock-on NREs. Fix: statement-form
-   `dict.Add(k, v);` → `dict[k] = v;` (idempotent) in data classes.
-   Guard each subsystem `Init()` individually so one failure can't abort
-   the rest.
-2. **PC resolution filter:** game built its resolution list from
-   `Screen.resolutions`, deleted every non-4:3 entry, then indexed
-   `list[Count-1]` = `list[-1]` on iPhone. Fix: synthetic design
-   resolution list (e.g. 1200×900), comment out PC `Screen.SetResolution`
-   calls, use screen aspect for the render camera.
-3. **Render chain:** main camera → render texture → layer quad → render
-   camera is fragile. Bypass it: main camera renders **direct to screen**
-   (`targetTexture = null`), render camera + quad off, disable any
-   `tk2dCamera` that overrides per-frame, far plane generous (camera at
-   z=-1000 with far=1000 clips exactly at z=0), full-screen rect.
-   A colored clear color (e.g. dark purple) splits "camera clear works"
-   from "sprites missing" in one screenshot.
-4. **Stuck overlay:** a design-sized fade/tint overlay stuck opaque covers
-   exactly the design area while art shows at the sides. Scan renderers
-   periodically; disable named `*Overlay*/*Tint*/*Flash*` renderers above
-   a size threshold — but **never** `*Background*` (killing legit
-   backgrounds leaves a grey void), and mind thresholds: a 1200×687 tint
-   slipped under a ≥700 height rule and dimmed everything.
-5. **Pillarbox:** set camera aspect to the design ratio (4:3), centered
-   rect, black bars. Full-screen aspect shows beyond-design fragments at
-   the edges. Maintain rect/aspect in a periodic enforcer; watch touch
-   alignment under the pillarbox next.
+- **v26:** Disabled large overlays, but the first rule also removed legitimate backgrounds and missed the tint overlay.
+- **v27:** Restricted overlay removal to named overlay/tint/flash objects and pillarboxed the camera to exact 1200×900.
+- **v28:** Tested gamma, texture-size, mipmap, material-color, and wrap/filter theories. Device logs proved those layers were not the cause.
+
+### v29–v32: Dummy shaders
+
+- **v29:** Added a replacement unlit shader, but a workflow variable bug stopped the build.
+- **v30:** Fixed the workflow bug and excluded depth shaders from the runtime swap. The replacement shader was stripped because nothing referenced it.
+- **v31:** Replaced dummy tk2d/font shaders in place with unlit alpha-blended shaders. Another workflow environment bug stopped the build before Unity ran.
+- **v32:** Fixed the environment bug. The title and bar scene became full-bright, and character sprites were clean.
+
+### v33–v36: Dialog stall
+
+- **v33:** Logged dialog definitions, lookup misses, window state, and taps. All dialog definitions had collapsed IDs, but lookup was not the stall.
+- **v34:** Removed hidden keyboard/gamepad polling while keeping touch-as-mouse. A duplicate serializable attribute broke compilation.
+- **v35:** Fixed attribute detection. Device logs proved all 379 dialog definitions had `id=0` and `steps=0`.
+- **v36:** Tried recovering dialog data from embedded JSON. Logs proved there was no JSON payload to recover.
+
+### v37–v41: ScriptableObject recovery
+
+- **v37:** Proved AssetRipper had exported dialog assets as empty shells and attempted recovery from the original PC files. Only 7 MonoBehaviours parsed because typetrees were missing.
+- **v38:** Generated typetrees from the original Managed DLLs. Recovery decoded the intro dialog with 33 steps, but a class-count assertion false-fired.
+- **v39:** Added structural dialog counting and a second recovery pass. 331 dialog assets recovered; 48 Query scenes remained empty.
+- **v40:** Retried failed MonoBehaviour reads and classified empty assets. Recovery worked, but invalid surrogate characters broke an asset write.
+- **v41:** Sanitized recovered strings and guarded each asset write. Dialog, options, and bubble/match gameplay were confirmed working on device.
+
+### v42–v45: Fullscreen polish
+
+- **v42:** Expanded the camera to fullscreen, filled side space with backgrounds, hid offscreen staging, and added the HuniePop app icon.
+- **v43:** Fixed background anchoring so filled backgrounds centered correctly instead of leaving an exposed strip.
+- **v44:** Zoomed the design out to 80% of screen height. Gameplay felt better, but backgrounds and HUD stretched wide.
+- **v45:** Uniformly cover-scaled only true backgrounds and left HUD/panels unscaled. Fullscreen, sharp, no black bars, and no stretch.
+
+### Final status
+
+**v45 — officially finished on December 27, 2026.**
 
 ---
 
-<a id="doc-06"></a>
+## Technical Notes
 
-## 06 — Dummy shaders: darkness + garbled sprites
+### Build architecture
 
-**The single most misleading trap.** AssetRipper exports shaders as
-dummies (`//DummyShaderTextExporter`): an **opaque Lambert surface
-shader** that ignores vertex color and texture alpha, lit only by
-ambient light (~0.2).
+The final workflow performs the whole port build on a macOS runner:
 
-Symptoms, both from that one shader:
-- **Uniform darkness** — white UI text renders grey (Lambert × ambient).
-- **Garbled/fragmented sprites** — opaque atlas quads show neighbouring
-  atlas fragments where alpha should cut them out.
+1. Download the reconstructed Unity project from private storage.
+2. Download the original PC files from private storage for data recovery.
+3. Recover empty ScriptableObject data from the original serialized files.
+4. Install Unity 2022.3.62f2 LTS and iOS Build Support.
+5. Activate Unity through repository secrets.
+6. Apply compile and runtime compatibility fixes to the reconstructed project.
+7. Build an IL2CPP Xcode project.
+8. Build and ad-hoc sign the iOS app inside-out.
+9. Package the IPA.
+10. Upload the IPA and logs to private storage.
 
-Dead ends that waste builds (all proven no-ops in the case study):
-- Forcing Gamma color space when the project is already Gamma.
-- Raising texture `maxTextureSize`/disabling mipmaps when already fine.
-- Whitening material `_Color` — tk2d materials have no `_Color` property.
-- Runtime shader swap via `Shader.Find` — an unreferenced shader in
-  `Assets/` is stripped from the build; `Shader.Find` returns null.
-  (Put backup shaders in `Assets/Resources/` if you need Find.)
+The workflow fails loudly when expected output is missing. A green workflow alone was never treated as proof that the IPA worked; device logs and screenshots decided each stage.
 
-**Fix:** replace every dummy shader **in place** (same name/GUID, so all
-materials pick it up) with a real unlit shader:
-`tex2D(_MainTex, uv) * vertexColor`, alpha blending
-(`Blend SrcAlpha OneMinusSrcAlpha`), `ZWrite Off`, `Cull Off`.
-Dummy depth-mask shaders become `ColorMask 0` + `ZWrite On`.
-Print every dummy found in the build log; fail loud if zero replaced.
-Exclude Depth shaders from any generic runtime swap, or masking breaks.
+### Why IL2CPP was required
 
----
+The PC build was a cooked Unity build using Mono-era assemblies. iOS does not allow the same JIT execution model, so copying the PC build into an iOS shell was not a viable route.
 
-<a id="doc-07"></a>
+The project had to be reconstructed and rebuilt ahead-of-time with IL2CPP.
 
-## 07 — Dialog / data stalls (no crash, nothing happens)
+### Compatibility fixes
 
-Silent stalls usually mean deserialized data is empty, not code crashing:
+Major categories of fixes included:
 
-- **Collapsed IDs:** every dialog definition deserialized with `id=0`
-  (names intact). Dictionary `Add` then throws duplicate-key (doc 05),
-  or lookups silently return the wrong/null definition.
-- **Missing `[Serializable]`:** nested step/line/branch classes lost the
-  attribute in decompile, so Unity deserializes definitions with empty
-  step lists. `PlayDialogScene` with `steps.Count == 0` silently does
-  nothing — HUD and character present, no dialog, no exception.
-- Fixes: audit data classes and add `[System.Serializable]` where
-  missing; make lookups fall back instead of returning null; log
-  `id=`, `name=`, `steps=` per definition so one log read proves it.
-- Distinguish hidden window vs alpha-0 vs input-not-landing by logging
-  dialog renderer enabled/active/bounds/vertex-alpha and every tap.
+- Legacy Unity 4 component shortcuts
+- Boo/UnityScript decompiler references
+- Duplicate assembly attributes
+- Removed WebPlayer and mesh APIs
+- C# 9 struct initialization limits
+- PC resolution selection on a phone display
+- PC render-texture presentation
+- Dummy exported shaders
+- Empty exported ScriptableObjects
+- UIScene lifecycle adoption
+- Framework signing
+- Hidden keyboard/gamepad input
+- Fullscreen camera and background fitting
 
----
+### Debugging method
 
-<a id="doc-08"></a>
+The port was not fixed by guessing one change at a time. Each round used evidence to identify the failing layer:
 
-## 08 — Touch-only input (remove hidden controls)
+- Full GitHub Actions job logs for compile and packaging failures
+- Native launch logs for crashes before managed code
+- Boot logs for initialization exceptions
+- Renderer scans for overlays, backgrounds, and offscreen staging
+- Dialog definition counts for the dialog stall
+- Printed shader source for the darkness/garble problem
+- Asset YAML inspection for empty ScriptableObjects
+- Phone screenshots for brightness, zoom, stretch, and fullscreen fit
 
-PC games poll keyboard/gamepad everywhere. On iPhone only touch should
-press anything — hidden input sources cause phantom presses and
-collisions with custom controls.
+Several attractive theories were explicitly ruled out by logs, including gamma/color space, texture caps, mipmaps, material color, dialog lookup IDs, embedded JSON recovery, and serializable attributes.
 
-- Rewrite across all scripts (balanced scanner, not regex-only):
-  `Input.GetKey/GetKeyDown/GetKeyUp/GetButton*` → `false`,
-  `GetAxis/GetAxisRaw` → `0f`, `anyKey/anyKeyDown` → `false`.
-- Print a full audit + kill count in the build log.
-- **Keep touch-as-mouse**: Unity maps touches to mouse position/buttons,
-  which is how taps reach a PC game's UI. Removing that breaks everything.
-- Log taps (mouse/touch/screen coords) while debugging input alignment,
-  especially under a pillarboxed camera rect.
+### Rendering solution
 
----
+The original PC presentation chain rendered the game into a texture and displayed that texture through a quad. On iPhone, that chain produced a black design area.
 
-<a id="doc-09"></a>
+The final port:
 
-## 09 — Logging that actually helps
+- Renders the main camera directly to the screen
+- Disables the presentation camera/quad path
+- Removes named tint/flash overlays that cover the design
+- Replaces dummy tk2d/font shaders in place
+- Expands the camera to the phone aspect ratio
+- Renders the 1200×900 design at 80% of screen height
+- Uniformly cover-scales true backgrounds
+- Leaves HUD bars and panels unscaled
+- Hides offscreen staged objects until they enter the design area
 
-You can't attach a debugger to a sideloaded IPA easily. Ship evidence:
+This avoids cropping gameplay, distorting characters, stretching the HUD, or using blurred side bars.
 
-- **Boot log** (Documents): earliest stages
-  (SubsystemRegistration → AfterAssembliesLoaded → BeforeSplashScreen →
-  BeforeSceneLoad), exceptions **deduped** (first per type+message+stack
-  top — otherwise 400 KB of repeats), color space, camera state.
-- **Native log**: constructor checkpoints, dlopen result, scene/window
-  attach (doc 04).
-- **Crash log**: signal handler incl. SIGTRAP + backtrace, uncaught
-  exceptions, stdout/stderr redirect.
-- **State dumps on a timer**: largest renderers (name/bounds/shader/
-  texture/color), dialog state, material swaps — each kill/swap logged
-  with the object's name so the culprit is named, not guessed.
-- **Screenshot to Documents** a few seconds in (relative filename —
-  doubling `persistentDataPath` silently fails to store).
-- **Print suspect source in the build log** (camera manager, dialog
-  manager, shader text, sample `.meta` files) when you can't read the
-  project locally. That print is what proved the dummy-shader cause.
-- Workflow hygiene: validate YAML, `bash -n` every run block, compile
-  embedded Python, AST-scan for undefined names, audit env vars reaching
-  Python/C# (unexported shell vars → `KeyError`), and execute transforms
-  against real/synthetic source before committing. Two case-study builds
-  died on exactly these (`_pathlib` NameError, unexported `PROJECT`).
+### Dialog data recovery
 
----
+AssetRipper reconstructed the project structure but exported dialog ScriptableObjects without their custom fields. The exported assets contained only a script reference and name.
 
-<a id="doc-10"></a>
+Recovery required generating typetrees from the original Managed DLLs, parsing the original serialized files, resolving cross-file object references, converting the recovered data to Unity YAML, and injecting it into the empty assets.
 
-## 10 — Case study timeline (34 builds, Dec 2026)
+Final recovery totals:
 
-A Unity 4-era PC game → iOS, GitHub-Actions-only, phone-tested.
+- 4,481 of 4,589 MonoBehaviours decoded in the successful typetree pass
+- 334 dialog assets recovered
+- 1,423 dialog steps recovered
+- Intro dialog recovered with 33 steps
+- 45 Query dialog scenes remained empty
 
-| Builds | Layer | Proven cause → fix |
-|---|---|---|
-| v1–v3 | Reconstruction | tar.xz opened as zip; AssetRipper API needs form-urlencoded → project exported |
-| v4–v6 | Unity install/license | pipefail SIGPIPE double-install; iOS module beside Unity.app; secrets-based license |
-| v7–v14 | Compile waves | Boo namespaces, AssemblyInfo, `.camera`/`.renderer` shortcuts, scope-aware renames, struct rules → clean compile |
-| v15 | Xcode | deployment target 13.0 rejected → 15.0 everywhere |
-| v16–v18 | Signing | nested UnityFramework unsigned; `--deep` doesn't walk Frameworks → inside-out ad-hoc signing |
-| v19–v21 | Launch | iOS 27 SDK + no UIScene lifecycle → SIGTRAP in UIApplicationMain → scene manifest + delegate |
-| v22 | Init | duplicate dictionary key aborted GameManager.Init → indexer assignment |
-| v23–v24 | Camera | PC 4:3 resolution filter emptied list on iPhone → synthetic 1200×900 |
-| v25 | Render chain | RT-quad chain black → direct-to-screen main camera |
-| v26–v27 | Overlay/pillarbox | stuck tint overlay; backgrounds wrongly killed → named-only kills, 4:3 pillarbox |
-| v28–v30 | Darkness dead ends | Gamma/atlas/material-color all no-ops; runtime shader stripped |
-| v31–v32 | **Dummy shaders** | opaque Lambert dummy = darkness + garble → replace in place, unlit alpha-blend |
-| v33–v34 | Dialog stall | all definition ids = 0; missing `[Serializable]` suspect; touch-only input audit |
+### Input
 
-Result at v32: full-brightness title and clean gameplay sprites on device.
-Dialog progression was the remaining layer at v34.
+The PC game expects mouse-style interaction. On iPhone, Unity touch-as-mouse provides the tap path.
 
-**Lesson:** most rounds were lost to guessing at a layer the logs hadn't
-proven yet. The rounds that worked printed the suspect source/state into
-the log first, then fixed exactly what it showed.
+Hidden keyboard and gamepad polling was neutralized so only touch input can press anything:
+
+- `Input.GetKey*` → `false`
+- `Input.GetButton*` → `false`
+- `Input.GetAxis*` → `0`
+- `Input.anyKey*` → `false`
+
+Touch-as-mouse remains enabled.
+
+### Signing and launch
+
+The IPA is unsigned for sideloading, but its frameworks still need consistent ad-hoc signatures for the test environment. The workflow signs frameworks and dylibs explicitly from the inside out, then signs the app and verifies `UnityFramework`.
+
+The workflow also adds UIScene lifecycle support because the Unity version used for the rebuild predates the newer iOS SDK launch requirement.
+
+### Privacy and distribution boundaries
+
+The reconstructed project and IPA contain full game data, so they belong in private storage only.
+
+This README intentionally excludes:
+
+- Game files
+- Reconstructed project files
+- IPA files
+- Extracted assets
+- Private storage identifiers or links
+- Credentials and secret values
+- Device logs containing private paths or account details
+
+Secret names may appear in the sanitized workflow as placeholders. Their values are never included.
 
 ---
 
-<a id="templates"></a>
+## License and Sharing Note
 
-## Templates
+This README is a technical write-up of a personal iOS porting project.
 
-Copy these into your own private build repo and fill in the TODOs. They contain placeholders only — no game files and no secret values.
+It does not include:
 
-### Workflow skeleton (`workflow-skeleton.yml`)
+- The HuniePop game
+- Game assets or extracted game data
+- A reconstructed Unity project
+- An IPA or other playable build
+- Private download links or storage identifiers
+- Credentials, tokens, passwords, or secret values
 
-```yaml
-# Sanitized skeleton — fill in your own private storage/secrets.
-# No game files, IDs, or credentials belong in a public copy of this file.
-name: Unity iOS Port
-on:
-  push:
-    paths: [".github/workflows/*.yml"]
-  workflow_dispatch:
+HuniePop and its artwork, characters, names, and other game content belong to their respective rights holders.
 
-env:
-  UNITY_VERSION: 2022.3.62f2
-  PROJECT_ZIP_NAME: Reconstructed_Project.zip  # your private upload
-
-jobs:
-  build:
-    runs-on: macos-15  # or your self-hosted macOS runner label
-    steps:
-      - name: Marker and disk check
-        run: df -h && xcodebuild -version
-
-      - name: Download reconstructed project (private storage)
-        env:
-          # GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_REFRESH_TOKEN
-          # as repo secrets, or your own private download step.
-          STORAGE_SECRET: ${{ secrets.STORAGE_SECRET }}
-        run: |
-          echo "TODO: download $PROJECT_ZIP_NAME privately and unzip"
-          test -d project/Assets
-
-      - name: Install Unity editor and iOS module headlessly
-        run: |
-          echo "TODO: install $UNITY_VERSION + iOS module exactly once"
-          test -d "/Applications/Unity/Hub/Editor/$UNITY_VERSION/PlaybackEngines/iOSSupport"
-
-      - name: Activate Unity license
-        env:
-          UNITY_USERNAME: ${{ secrets.UNITY_USERNAME }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        run: echo "TODO: headless activation with secrets"
-
-      - name: Compile fixes for decompiled scripts
-        run: |
-          # Apply docs/03 transforms; print all CS errors + counts; fail loud.
-          echo "TODO"
-
-      - name: Build iOS Xcode project with Unity
-        run: |
-          # IL2CPP, ARM64, Metal, stripping disabled while debugging.
-          # Replace dummy shaders in place first (docs/06).
-          echo "TODO"
-
-      - name: Build IPA with Xcode
-        run: |
-          # Deployment target 15.0+; UIScene manifest (docs/04);
-          # sign Frameworks/*.framework + *.dylib, then app, ad-hoc.
-          echo "TODO"
-
-      - name: Upload IPA and logs to private storage
-        run: echo "TODO: private upload only — IPA contains full game data"
-```
-
-### Unlit vertex-color shader (`UnlitVertexColor.shader`)
-
-```hlsl
-// Replacement body for dummy tk2d-style shaders (docs/06).
-// Keep the original Shader "name" line when replacing in place so
-// existing materials pick it up by GUID/name.
-Shader "Custom/UnlitVertexColor"
-{
-    Properties { _MainTex ("Base (RGB) Trans (A)", 2D) = "white" {} }
-    SubShader
-    {
-        Tags { "Queue"="Transparent" "IgnoreProjector"="True" "RenderType"="Transparent" }
-        Cull Off
-        Lighting Off
-        ZWrite Off
-        Blend SrcAlpha OneMinusSrcAlpha
-        Pass
-        {
-            CGPROGRAM
-            #pragma vertex vert
-            #pragma fragment frag
-            #include "UnityCG.cginc"
-            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; fixed4 color : COLOR; };
-            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; fixed4 color : COLOR; };
-            sampler2D _MainTex;
-            v2f vert (appdata v) {
-                v2f o;
-                o.pos = UnityObjectToClipPos(v.vertex);
-                o.uv = v.uv;
-                o.color = v.color;
-                return o;
-            }
-            fixed4 frag (v2f i) : SV_Target {
-                return tex2D(_MainTex, i.uv) * i.color;
-            }
-            ENDCG
-        }
-    }
-}
-```
-
----
-
-<a id="checklists"></a>
-
-## Checklists
-
-### Pre-commit checklist (every build)
-
-- [ ] YAML parses; step count as expected
-- [ ] `bash -n` clean on every run block
-- [ ] Embedded Python compiles; AST scan: zero undefined names
-- [ ] Env audit: every var Python/C# reads is exported or step/global env
-- [ ] Transforms executed against real (or faithful synthetic) source
-- [ ] Replacement counts asserted fail-loud (zero matches = build fails)
-- [ ] Version markers consistent (boot log string, build number, IPA name)
-- [ ] Diff vs previous version is only the intended change
-- [ ] No secrets, game files, or private IDs in the workflow
-- [ ] Output/logs go to private storage; no artifacts if space is tight
-- [ ] Remember: committing the workflow auto-starts the build — don't
-      also press Run
-
-### Device test checklist
-
-- [ ] Delete the old guest/app container (stale unsigned containers lie)
-- [ ] Fresh-import the new IPA; launch landscape if the game is landscape
-- [ ] Wait ~10s past the Unity logo before judging
-- [ ] Screenshot title + first gameplay screen
-- [ ] Tap through: does touch land where it looks like it lands?
-- [ ] If broken, send ALL Documents logs:
-      native, boot, crash, stdout (+ screenshot file if present)
-- [ ] Read the **first** exception / last checkpoint first
-- [ ] Don't declare fixed on a green build — device proof only
-
----
-
-<a id="license-note"></a>
-
-## License / sharing note
-
-This guide is original documentation of a porting process. It contains no
-game assets, code from any game, or third-party proprietary material, and
-may be shared publicly.
-
-It does **not** grant rights to any game. Only port games you legally own,
-keep reconstructed projects and built IPAs private, and do not distribute
-them.
+Anyone attempting a similar rebuild should use their own legally obtained game files, keep game-data-bearing outputs private, and store credentials only in repository secrets.
